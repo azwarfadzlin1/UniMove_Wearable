@@ -68,6 +68,7 @@ import androidx.wear.compose.material.TimeText
 import com.example.unimove_wearable.presentation.theme.UniMove_WearableTheme
 import com.example.unimove_wearable.tracking.FitnessTracker
 import com.example.unimove_wearable.tracking.RunSummary
+import com.example.unimove_wearable.tracking.SyncStatus
 import com.example.unimove_wearable.tracking.TrackingForegroundService
 import com.example.unimove_wearable.tracking.TrackingPhase
 import com.example.unimove_wearable.tracking.TrackingUiState
@@ -267,11 +268,16 @@ class MainActivity : ComponentActivity() {
             hasAllPermissionsState = hasRequiredPermissions()
             if (hasAllPermissionsState) {
                 startTrackingService()
+            } else {
+                FitnessTracker.reportPermissionError()
             }
         }
 
     private fun requiredPermissions(): List<String> {
         val permissions = mutableListOf(Manifest.permission.ACTIVITY_RECOGNITION)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permissions += Manifest.permission.POST_NOTIFICATIONS
+        }
         if (Build.VERSION.SDK_INT >= 36) {
             permissions += "android.permission.health.READ_HEART_RATE"
         } else {
@@ -416,8 +422,12 @@ private fun RunStartScreen(
         }
         item {
             PrimaryActionButton(
-                text = if (hasAllPermissions) "Start run" else "Grant access",
-                enabled = uiState.isSupported,
+                text = when {
+                    !uiState.capabilitiesChecked -> "Checking sensors"
+                    hasAllPermissions -> "Start run"
+                    else -> "Grant access"
+                },
+                enabled = uiState.capabilitiesChecked && uiState.isSupported,
                 onClick = onRunTapped,
             )
         }
@@ -502,6 +512,11 @@ private fun LiveRunScreen(
         }
         item {
             PhoneStatusPill(isConnected = uiState.isPhoneConnected)
+        }
+        uiState.errorMessage?.let { error ->
+            item {
+                StatusPanel(text = error, color = RunRed)
+            }
         }
         item {
             ControlRow(
@@ -773,10 +788,13 @@ private fun StatusPanel(
 @Composable
 private fun SyncPanel(uiState: TrackingUiState) {
     val spec = LocalWatchUiSpec.current
-    val color = when {
-        uiState.hasPendingSync -> RunAmber
-        uiState.lastSyncEpochMs != null -> RunMint
-        else -> RunMuted
+    val color = when (uiState.syncStatus) {
+        SyncStatus.FAILED -> RunRed
+        SyncStatus.PENDING,
+        SyncStatus.RETRYING,
+        -> RunAmber
+        SyncStatus.SYNCED -> RunMint
+        SyncStatus.NONE -> RunMuted
     }
     RoundedPanel {
         Row(
@@ -1116,27 +1134,30 @@ private fun startStatusText(
 ): String {
     return when {
         uiState.errorMessage != null -> uiState.errorMessage
+        !uiState.capabilitiesChecked -> "Checking Health Services running capabilities."
         !uiState.isSupported -> "This watch does not support distance and heart-rate run tracking."
-        !hasAllPermissions -> "Grant motion and heart-rate access to start."
+        !hasAllPermissions -> "Grant motion, heart-rate, and notification access to start."
         else -> "Ready to start. Live stats will sync to your phone."
     }
 }
 
 private fun syncText(uiState: TrackingUiState): String {
-    return when {
-        uiState.hasPendingSync -> "Sync queued for phone"
-        uiState.lastSyncEpochMs != null -> "Synced to phone"
-        uiState.isPhoneConnected -> "Ready to sync"
-        else -> "Will sync when phone connects"
+    return when (uiState.syncStatus) {
+        SyncStatus.FAILED -> "Sync failed; retrying when phone returns"
+        SyncStatus.RETRYING -> "Retrying sync"
+        SyncStatus.PENDING -> if (uiState.isPhoneConnected) "Sync pending" else "Sync pending; phone unavailable"
+        SyncStatus.SYNCED -> "Synced to phone"
+        SyncStatus.NONE -> if (uiState.isPhoneConnected) "Phone connected" else "Phone unavailable"
     }
 }
 
 private fun compactSyncText(uiState: TrackingUiState): String {
-    return when {
-        uiState.hasPendingSync -> "queued"
-        uiState.lastSyncEpochMs != null -> "synced"
-        uiState.isPhoneConnected -> "ready"
-        else -> "offline"
+    return when (uiState.syncStatus) {
+        SyncStatus.FAILED -> "failed"
+        SyncStatus.RETRYING -> "retrying"
+        SyncStatus.PENDING -> "pending"
+        SyncStatus.SYNCED -> "synced"
+        SyncStatus.NONE -> if (uiState.isPhoneConnected) "ready" else "offline"
     }
 }
 

@@ -1,6 +1,11 @@
 package com.example.unimove_wearable.tracking
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.health.services.client.ExerciseClient
 import androidx.health.services.client.ExerciseUpdateCallback
 import androidx.health.services.client.HealthServices
@@ -30,25 +35,33 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
 
 object FitnessTracker {
-    private const val SYNC_INTERVAL_MS = 5_000L
-    private const val PREFS_NAME = "unimove_prefs"
-    private const val KEY_PENDING_SYNC = "pending_sync"
-    private const val KEY_LAST_SEQUENCE_NUMBER = "last_sequenceNumber"
+    private const val TAG = "WatchSyncDebug"
+    private const val LIVE_UPDATE_INTERVAL_MS = 5_000L
+    private const val CONNECTION_POLL_INTERVAL_MS = 5_000L
+    private const val PENDING_RETRY_INTERVAL_MS = 30_000L
 
     private val _uiState = MutableStateFlow(TrackingUiState())
     val uiState: StateFlow<TrackingUiState> = _uiState.asStateFlow()
 
-    private var exerciseClient: ExerciseClient? = null
-    private var appContext: Context? = null
-    private var lastSyncAttemptEpochMs: Long = 0L
-    private var sessionId: Long = 0L
-    private var nextSequenceNumber: Long = 0L
-    private var lastAckedSequenceNumber: Long = 0L
-    private val heartRates = mutableListOf<Int>()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val sequenceLock = Any()
+    private val lastAckedSequenceBySession = ConcurrentHashMap<Long, Long>()
+    private val heartRates = mutableListOf<Int>()
+
+    @Volatile private var appContext: Context? = null
+    private var exerciseClient: ExerciseClient? = null
+    private var summaryStore: RunSummaryStore? = null
+    private var connectionMonitoringStarted = false
+    private var sessionId = 0L
+    private var nextSequenceNumber = 0L
+    private var lastLivePublishEpochMs = 0L
+    private var lastPendingRetryEpochMs = 0L
+    private var finalSummaryForSession: RunSummary? = null
+    private var finalPublishStarted = false
 
     private val callback = object : ExerciseUpdateCallback {
         override fun onAvailabilityChanged(
@@ -56,215 +69,232 @@ object FitnessTracker {
             availability: Availability,
         ) {
             if (dataType == DataType.HEART_RATE_BPM) {
-                _uiState.value = _uiState.value.copy(statusMessage = availability.toString())
+                Log.d(TAG, "Heart-rate availability changed: $availability")
             }
         }
 
         override fun onExerciseUpdateReceived(update: ExerciseUpdate) {
-            val state = update.exerciseStateInfo.state
+            val exerciseState = update.exerciseStateInfo.state
             val checkpoint = update.activeDurationCheckpoint
+            val currentState = _uiState.value
             val latestMetrics = update.latestMetrics
 
-            val hrList = latestMetrics.getData(DataType.HEART_RATE_BPM)
-            val currentHeartRate = hrList.lastOrNull()?.value?.roundToInt() ?: _uiState.value.heartRate
-
-            if (currentHeartRate != null && state == ExerciseState.ACTIVE) {
-                heartRates.add(currentHeartRate)
+            val currentHeartRate = latestMetrics.getData(DataType.HEART_RATE_BPM)
+                .lastOrNull()?.value?.roundToInt() ?: currentState.heartRate
+            if (currentHeartRate != null && exerciseState == ExerciseState.ACTIVE) {
+                synchronized(heartRates) { heartRates.add(currentHeartRate) }
             }
 
-            val currentDistance =
-                latestMetrics.getData(DataType.DISTANCE_TOTAL)?.total ?: _uiState.value.distanceMeters
-            val currentSteps =
-                latestMetrics.getData(DataType.STEPS_TOTAL)?.total ?: _uiState.value.steps
-
+            val currentDistance = latestMetrics.getData(DataType.DISTANCE_TOTAL)?.total
+                ?: currentState.distanceMeters
+            val currentSteps = latestMetrics.getData(DataType.STEPS_TOTAL)?.total
+                ?: currentState.steps
             val nextPhase = when {
-                state.isEnded -> TrackingPhase.SUMMARY
-                state == ExerciseState.ACTIVE -> TrackingPhase.RUNNING
-                state == ExerciseState.USER_PAUSED || state == ExerciseState.AUTO_PAUSED -> TrackingPhase.PAUSED
-                _uiState.value.phase == TrackingPhase.STOPPING -> TrackingPhase.STOPPING
-                _uiState.value.phase == TrackingPhase.SUMMARY -> TrackingPhase.SUMMARY
+                exerciseState.isEnded -> TrackingPhase.SUMMARY
+                exerciseState == ExerciseState.ACTIVE -> TrackingPhase.RUNNING
+                exerciseState == ExerciseState.USER_PAUSED ||
+                    exerciseState == ExerciseState.AUTO_PAUSED -> TrackingPhase.PAUSED
+                currentState.phase == TrackingPhase.STOPPING -> TrackingPhase.STOPPING
                 else -> TrackingPhase.STARTING
             }
+            val baseDurationMs = checkpoint?.activeDuration?.toMillis()
+                ?: currentState.activeDurationBaseMs
+            val checkpointEpochMs = checkpoint?.time?.toEpochMilli()
+                ?: currentState.activeDurationCheckpointEpochMs
+            val elapsedMs = calculateElapsedMs(baseDurationMs, checkpointEpochMs, nextPhase)
 
-            val elapsedMs = calculateElapsedMs(
-                baseDurationMs = checkpoint?.activeDuration?.toMillis()
-                    ?: _uiState.value.activeDurationBaseMs,
-                checkpointEpochMs = checkpoint?.time?.toEpochMilli()
-                    ?: _uiState.value.activeDurationCheckpointEpochMs,
-                phase = nextPhase,
-            )
-
-            val summary = if (state.isEnded) {
-                RunSummary(
-                    sessionId = sessionId,
-                    sequenceNumber = nextSequenceNumber + 1L,
-                    durationMs = elapsedMs,
+            if (exerciseState.isEnded) {
+                completeSession(
+                    elapsedMs = elapsedMs,
                     distanceMeters = currentDistance,
                     steps = currentSteps,
-                    averageHeartRate = if (heartRates.isNotEmpty()) heartRates.average().roundToInt() else null,
-                    paceMsPerKm = calculatePaceMsPerKm(elapsedMs, currentDistance),
-                    timestamp = System.currentTimeMillis(),
+                    heartRate = currentHeartRate,
+                    baseDurationMs = baseDurationMs,
+                    checkpointEpochMs = checkpointEpochMs,
                 )
-            } else {
-                null
+                return
             }
 
-            _uiState.value = _uiState.value.copy(
+            if (finalSummaryForSession != null) return
+
+            _uiState.value = currentState.copy(
                 phase = nextPhase,
                 distanceMeters = currentDistance,
                 steps = currentSteps,
                 heartRate = currentHeartRate,
-                activeDurationBaseMs = checkpoint?.activeDuration?.toMillis()
-                    ?: _uiState.value.activeDurationBaseMs,
-                activeDurationCheckpointEpochMs = checkpoint?.time?.toEpochMilli()
-                    ?: _uiState.value.activeDurationCheckpointEpochMs,
-                lastCompletedSessionId = if (state.isEnded) sessionId else _uiState.value.lastCompletedSessionId,
+                activeDurationBaseMs = baseDurationMs,
+                activeDurationCheckpointEpochMs = checkpointEpochMs,
                 statusMessage = null,
                 errorMessage = null,
-                summary = summary ?: _uiState.value.summary,
             )
-
-            // Persist the final payload before publishing it. A fast phone ACK
-            // can otherwise clear the flag before it is set, leaving a run
-            // incorrectly marked as pending after a successful sync.
-            if (state.isEnded) {
-                summary?.let { savePendingSummary(it) }
-            }
-
-            maybeSendUpdate(
+            maybePublishLiveUpdate(
                 distanceMeters = currentDistance,
                 steps = currentSteps,
                 heartRate = currentHeartRate,
                 activeDurationMs = elapsedMs,
-                ended = state.isEnded,
-                summary = summary,
             )
-
-            if (state.isEnded) {
-                clearCallback()
-            }
         }
 
-        override fun onRegistered() = Unit
+        override fun onRegistered() {
+            Log.d(TAG, "Health Services callback registered")
+        }
 
         override fun onRegistrationFailed(throwable: Throwable) {
-            _uiState.value = _uiState.value.copy(
-                phase = TrackingPhase.ERROR,
-                errorMessage = throwable.message ?: "Unable to register Health Services callback.",
-            )
+            Log.e(TAG, "Health Services callback registration failed", throwable)
+            exerciseClient?.let { client ->
+                scope.launch { runCatching { client.endExercise() } }
+            }
+            setFatalError(throwable.message ?: "Unable to register the Health Services callback.")
         }
 
         override fun onLapSummaryReceived(lapSummary: ExerciseLapSummary) = Unit
     }
 
+    @Synchronized
     fun initialize(context: Context) {
-        if (appContext != null) {
-            return
-        }
+        if (appContext != null) return
 
-        appContext = context.applicationContext
-        exerciseClient = HealthServices.getClient(context.applicationContext).exerciseClient
+        val applicationContext = context.applicationContext
+        appContext = applicationContext
+        exerciseClient = HealthServices.getClient(applicationContext).exerciseClient
+        summaryStore = RunSummaryStore(applicationContext)
+
+        val pending = summaryStore.orEmptyPending()
+        _uiState.value = _uiState.value.copy(
+            summary = summaryStore?.lastSummary(),
+            hasPendingSync = pending.isNotEmpty(),
+            syncStatus = if (pending.isNotEmpty()) SyncStatus.PENDING else SyncStatus.NONE,
+        )
         checkCapabilities()
-        loadLastSummary()
         startConnectionMonitoring()
     }
 
-    private fun startConnectionMonitoring() {
-        val context = appContext ?: return
-        val nodeClient = Wearable.getNodeClient(context)
-
-        scope.launch {
-            while (true) {
-                try {
-                    val isConnected = nodeClient.connectedNodes.await().isNotEmpty()
-                    val wasConnected = _uiState.value.isPhoneConnected
-                    if (wasConnected != isConnected) {
-                        _uiState.value = _uiState.value.copy(isPhoneConnected = isConnected)
-                        if (!wasConnected && isConnected) {
-                            retryPendingSummarySync()
-                        }
-                    }
-                } catch (_: Exception) {
-                    // Ignore transient connection failures.
-                }
-                delay(5_000)
-            }
-        }
-    }
-
     fun startTracking() {
-        val client = exerciseClient ?: return
-
-        if (_uiState.value.phase == TrackingPhase.RUNNING ||
-            _uiState.value.phase == TrackingPhase.STARTING ||
-            _uiState.value.phase == TrackingPhase.PAUSED
-        ) {
+        val client = exerciseClient
+        val context = appContext
+        val store = summaryStore
+        if (client == null || context == null || store == null) {
+            setFatalError("Workout tracking is not initialized.")
             return
         }
 
-        sessionId = System.currentTimeMillis()
-        lastSyncAttemptEpochMs = 0L
-        nextSequenceNumber = 0L
-        lastAckedSequenceNumber = 0L
-        heartRates.clear()
-        clearPendingSummaryFlag()
-        _uiState.value = TrackingUiState(
+        if (_uiState.value.phase in ACTIVE_PHASES) {
+            Log.d(TAG, "Ignoring duplicate START for active session=$sessionId")
+            return
+        }
+
+        _uiState.value = _uiState.value.copy(
             phase = TrackingPhase.STARTING,
-            isSupported = _uiState.value.isSupported,
-            isPhoneConnected = _uiState.value.isPhoneConnected,
-            statusMessage = "Preparing sensors",
+            statusMessage = "Checking sensors and permissions",
+            errorMessage = null,
         )
 
-        client.setUpdateCallback(callback)
-
         scope.launch {
+            if (!hasRequiredPermissions(context)) {
+                val message = "Motion, heart-rate, and notification access are required. Open UniMove on the watch to grant access."
+                Log.e(TAG, message)
+                setFatalError(message)
+                return@launch
+            }
+
+            val runningCapabilities = runCatching {
+                client.getCapabilities().getExerciseTypeCapabilities(ExerciseType.RUNNING)
+            }.onFailure { Log.e(TAG, "Unable to read Health Services capabilities", it) }
+                .getOrElse {
+                    setCapabilityError(it.message ?: "Unable to read Health Services capabilities.")
+                    return@launch
+                }
+
+            if (!supportsRequiredMetrics(runningCapabilities)) {
+                val message = "This watch must support heart rate, distance, and steps for running."
+                Log.e(TAG, message)
+                _uiState.value = _uiState.value.copy(
+                    phase = TrackingPhase.ERROR,
+                    capabilitiesChecked = true,
+                    isSupported = false,
+                    statusMessage = null,
+                    errorMessage = message,
+                )
+                return@launch
+            }
+
+            val newSessionId = runCatching { store.createSessionId() }
+                .onFailure { Log.e(TAG, "Unable to create a durable session id", it) }
+                .getOrElse {
+                    setFatalError(it.message ?: "Unable to save a new workout on this watch.")
+                    return@launch
+                }
+            synchronized(sequenceLock) {
+                sessionId = newSessionId
+                nextSequenceNumber = 0L
+                finalSummaryForSession = null
+                finalPublishStarted = false
+            }
+            lastLivePublishEpochMs = 0L
+            synchronized(heartRates) { heartRates.clear() }
+
+            val pending = store.pendingSummaries().isNotEmpty()
+            _uiState.value = TrackingUiState(
+                phase = TrackingPhase.STARTING,
+                capabilitiesChecked = true,
+                isSupported = true,
+                isPhoneConnected = _uiState.value.isPhoneConnected,
+                hasPendingSync = pending,
+                syncStatus = if (pending) SyncStatus.PENDING else SyncStatus.NONE,
+                summary = store.lastSummary(),
+                statusMessage = "Preparing sensors",
+            )
+
+            client.setUpdateCallback(callback)
             runCatching {
                 client.startExercise(
                     ExerciseConfig(
                         exerciseType = ExerciseType.RUNNING,
-                        dataTypes = setOf(
-                            DataType.HEART_RATE_BPM,
-                            DataType.DISTANCE_TOTAL,
-                            DataType.STEPS_TOTAL,
-                        ),
+                        dataTypes = REQUIRED_DATA_TYPES,
                         isAutoPauseAndResumeEnabled = false,
                         isGpsEnabled = false,
                     ),
                 )
+            }.onSuccess {
+                Log.i(TAG, "Started Health Services exercise session=$newSessionId")
             }.onFailure {
+                Log.e(TAG, "Unable to start Health Services exercise", it)
                 clearCallback()
-                _uiState.value = _uiState.value.copy(
-                    phase = TrackingPhase.ERROR,
-                    statusMessage = null,
-                    errorMessage = it.message ?: "Unable to start workout.",
-                )
+                setFatalError(it.message ?: "Unable to start the workout.")
             }
         }
     }
 
-    fun stopTracking() {
+    fun stopTracking(requestedSessionId: Long? = null) {
         val client = exerciseClient ?: return
-
-        if (_uiState.value.phase != TrackingPhase.RUNNING &&
-            _uiState.value.phase != TrackingPhase.STARTING &&
-            _uiState.value.phase != TrackingPhase.PAUSED
-        ) {
+        if (requestedSessionId != null && requestedSessionId != sessionId) {
+            Log.w(TAG, "Ignoring STOP for session=$requestedSessionId; active session=$sessionId")
+            return
+        }
+        val previousPhase = _uiState.value.phase
+        if (previousPhase == TrackingPhase.STOPPING || previousPhase == TrackingPhase.SUMMARY) {
+            Log.d(TAG, "Ignoring duplicate STOP for session=$sessionId phase=$previousPhase")
+            return
+        }
+        if (previousPhase !in TRACKABLE_PHASES) {
+            Log.d(TAG, "Ignoring STOP without an active exercise")
             return
         }
 
         _uiState.value = _uiState.value.copy(
             phase = TrackingPhase.STOPPING,
             statusMessage = "Ending workout",
+            errorMessage = null,
         )
-
         scope.launch {
             runCatching { client.endExercise() }
+                .onSuccess { Log.i(TAG, "Requested exercise end session=$sessionId") }
                 .onFailure {
-                    clearCallback()
+                    Log.e(TAG, "Unable to end Health Services exercise", it)
                     _uiState.value = _uiState.value.copy(
-                        phase = TrackingPhase.ERROR,
+                        phase = previousPhase,
                         statusMessage = null,
-                        errorMessage = it.message ?: "Unable to stop workout.",
+                        errorMessage = it.message ?: "Unable to end the workout. Tap stop to retry.",
                     )
                 }
         }
@@ -272,305 +302,393 @@ object FitnessTracker {
 
     fun pauseTracking() {
         val client = exerciseClient ?: return
-        if (_uiState.value.phase != TrackingPhase.RUNNING) return
-
+        if (_uiState.value.phase != TrackingPhase.RUNNING) {
+            Log.d(TAG, "Ignoring duplicate/invalid PAUSE in phase=${_uiState.value.phase}")
+            return
+        }
         scope.launch {
             runCatching { client.pauseExercise() }
+                .onSuccess { Log.i(TAG, "Requested exercise pause session=$sessionId") }
+                .onFailure {
+                    Log.e(TAG, "Unable to pause Health Services exercise", it)
+                    _uiState.value = _uiState.value.copy(
+                        errorMessage = it.message ?: "Unable to pause the workout.",
+                    )
+                }
         }
     }
 
     fun resumeTracking() {
         val client = exerciseClient ?: return
-        if (_uiState.value.phase != TrackingPhase.PAUSED) return
-
+        if (_uiState.value.phase != TrackingPhase.PAUSED) {
+            Log.d(TAG, "Ignoring duplicate/invalid RESUME in phase=${_uiState.value.phase}")
+            return
+        }
         scope.launch {
             runCatching { client.resumeExercise() }
+                .onSuccess { Log.i(TAG, "Requested exercise resume session=$sessionId") }
+                .onFailure {
+                    Log.e(TAG, "Unable to resume Health Services exercise", it)
+                    _uiState.value = _uiState.value.copy(
+                        errorMessage = it.message ?: "Unable to resume the workout.",
+                    )
+                }
         }
     }
 
-    fun handlePhoneAck(
-        sessionId: Long,
-        sequenceNumber: Long,
-        accepted: Boolean,
-    ) {
-        if (sessionId != this.sessionId && _uiState.value.summary?.sessionId != sessionId) {
+    fun handlePhoneAck(sessionId: Long, sequenceNumber: Long, accepted: Boolean) {
+        val store = summaryStore ?: return
+        val removedPending = store.acknowledge(sessionId, sequenceNumber)
+        val previousAck = lastAckedSequenceBySession[sessionId] ?: Long.MIN_VALUE
+        if (sequenceNumber < previousAck) {
+            Log.d(TAG, "Ignored stale ACK session=$sessionId seq=$sequenceNumber last=$previousAck")
+            return
+        }
+        lastAckedSequenceBySession[sessionId] = maxOf(previousAck, sequenceNumber)
+
+        val stillPending = store.pendingSummaries().isNotEmpty()
+        _uiState.value = _uiState.value.copy(
+            lastSyncEpochMs = System.currentTimeMillis(),
+            hasPendingSync = stillPending,
+            syncStatus = if (stillPending) SyncStatus.PENDING else SyncStatus.SYNCED,
+            statusMessage = when {
+                stillPending -> "Other completed runs are still waiting to sync"
+                accepted -> "Synced to phone"
+                else -> "Already received by phone"
+            },
+        )
+        Log.i(
+            TAG,
+            "Processed phone ACK session=$sessionId seq=$sequenceNumber accepted=$accepted " +
+                "clearedPending=$removedPending remainingPending=$stillPending",
+        )
+    }
+
+    fun handlePhoneCommand(command: String, requestedSessionId: Long?) {
+        when (command) {
+            DataLayerContracts.COMMAND_START -> startTracking()
+            DataLayerContracts.COMMAND_PAUSE -> pauseTracking()
+            DataLayerContracts.COMMAND_RESUME -> resumeTracking()
+            DataLayerContracts.COMMAND_STOP -> stopTracking(requestedSessionId)
+            DataLayerContracts.COMMAND_SYNC_STATUS -> retryPendingSummarySync()
+            else -> Log.w(TAG, "Ignoring unknown phone command=$command")
+        }
+    }
+
+    fun retryPendingSummarySync() {
+        val pending = summaryStore.orEmptyPending()
+        if (pending.isEmpty()) {
+            lastPendingRetryEpochMs = 0L
+            _uiState.value = _uiState.value.copy(
+                hasPendingSync = false,
+                syncStatus = if (_uiState.value.lastSyncEpochMs != null) SyncStatus.SYNCED else SyncStatus.NONE,
+            )
             return
         }
 
-        lastAckedSequenceNumber = maxOf(lastAckedSequenceNumber, sequenceNumber)
-        val pendingSummary = loadPendingSummary()
-        if (pendingSummary != null &&
-            pendingSummary.sessionId == sessionId &&
-            pendingSummary.sequenceNumber == sequenceNumber
-        ) {
-            clearPendingSummaryFlag()
-        }
-
+        lastPendingRetryEpochMs = System.currentTimeMillis()
         _uiState.value = _uiState.value.copy(
-            lastSyncEpochMs = System.currentTimeMillis(),
-            hasPendingSync = pendingSummary?.let {
-                !(it.sessionId == sessionId && it.sequenceNumber == sequenceNumber)
-            } ?: false,
-            statusMessage = if (accepted) "Synced to phone" else "Phone already has this update",
+            hasPendingSync = true,
+            syncStatus = SyncStatus.RETRYING,
+            statusMessage = "Retrying sync to phone",
         )
-    }
-
-    fun handlePhoneCommand(command: String, sessionId: Long?) {
-        when (command) {
-            "START" -> startTracking()
-            "PAUSE" -> pauseTracking()
-            "RESUME" -> resumeTracking()
-            "STOP" -> {
-                if (sessionId == null || sessionId == this.sessionId) {
-                    stopTracking()
-                }
-            }
-            "SYNC_STATUS" -> retryPendingSummarySync()
-        }
+        pending.forEach(::publishPendingSummary)
     }
 
     fun finishSession() {
+        val current = _uiState.value
         _uiState.value = TrackingUiState(
-            isSupported = _uiState.value.isSupported,
-            isPhoneConnected = _uiState.value.isPhoneConnected,
-            summary = _uiState.value.summary,
-            hasPendingSync = _uiState.value.hasPendingSync,
-            lastSyncEpochMs = _uiState.value.lastSyncEpochMs,
+            capabilitiesChecked = current.capabilitiesChecked,
+            isSupported = current.isSupported,
+            isPhoneConnected = current.isPhoneConnected,
+            summary = current.summary,
+            hasPendingSync = current.hasPendingSync,
+            syncStatus = current.syncStatus,
+            lastSyncEpochMs = current.lastSyncEpochMs,
         )
     }
 
-    fun reset() {
+    fun reportPermissionError() {
+        setFatalError("Motion, heart-rate, and notification access are required to start a run.")
+    }
+
+    private fun completeSession(
+        elapsedMs: Long,
+        distanceMeters: Double,
+        steps: Long,
+        heartRate: Int?,
+        baseDurationMs: Long,
+        checkpointEpochMs: Long?,
+    ) {
+        if (sessionId == 0L) {
+            setFatalError("Health Services ended an exercise without a UniMove session.")
+            return
+        }
+
+        val summary = synchronized(sequenceLock) {
+            finalSummaryForSession ?: RunSummary(
+                sessionId = sessionId,
+                sequenceNumber = ++nextSequenceNumber,
+                durationMs = elapsedMs,
+                distanceMeters = distanceMeters,
+                steps = steps,
+                averageHeartRate = synchronized(heartRates) {
+                    if (heartRates.isEmpty()) heartRate else heartRates.average().roundToInt()
+                },
+                paceMsPerKm = calculatePaceMsPerKm(elapsedMs, distanceMeters),
+                timestamp = System.currentTimeMillis(),
+            ).also { finalSummaryForSession = it }
+        }
+
+        val store = summaryStore
+        if (store == null || !store.savePending(summary)) {
+            Log.e(TAG, "Unable to persist final summary session=${summary.sessionId}")
+            setFatalError("The completed run could not be saved locally. Keep the app open and retry.")
+            return
+        }
+
+        _uiState.value = _uiState.value.copy(
+            phase = TrackingPhase.SUMMARY,
+            distanceMeters = distanceMeters,
+            steps = steps,
+            heartRate = heartRate,
+            activeDurationBaseMs = baseDurationMs,
+            activeDurationCheckpointEpochMs = checkpointEpochMs,
+            lastCompletedSessionId = summary.sessionId,
+            hasPendingSync = true,
+            syncStatus = SyncStatus.PENDING,
+            statusMessage = "Sync pending",
+            errorMessage = null,
+            summary = summary,
+        )
         clearCallback()
-        _uiState.value = TrackingUiState(
-            isSupported = _uiState.value.isSupported,
-            isPhoneConnected = _uiState.value.isPhoneConnected,
-            summary = _uiState.value.summary,
-            hasPendingSync = _uiState.value.hasPendingSync,
-            lastSyncEpochMs = _uiState.value.lastSyncEpochMs,
-        )
-    }
 
-    private fun saveSummaryLocally(summary: RunSummary) {
-        val context = appContext ?: return
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        prefs.edit().apply {
-            putLong("last_sessionId", summary.sessionId)
-            putLong(KEY_LAST_SEQUENCE_NUMBER, summary.sequenceNumber)
-            putLong("last_durationMs", summary.durationMs)
-            putFloat("last_distanceMeters", summary.distanceMeters.toFloat())
-            putLong("last_steps", summary.steps)
-            putInt("last_avgHeartRate", summary.averageHeartRate ?: 0)
-            putLong("last_paceMsPerKm", summary.paceMsPerKm)
-            putLong("last_timestamp", summary.timestamp)
-            apply()
+        val shouldPublish = synchronized(sequenceLock) {
+            if (finalPublishStarted) false else {
+                finalPublishStarted = true
+                true
+            }
         }
+        if (shouldPublish) publishPendingSummary(summary)
     }
 
-    private fun savePendingSummary(summary: RunSummary) {
+    private fun maybePublishLiveUpdate(
+        distanceMeters: Double,
+        steps: Long,
+        heartRate: Int?,
+        activeDurationMs: Long,
+    ) {
         val context = appContext ?: return
-        saveSummaryLocally(summary)
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_PENDING_SYNC, true)
-            .apply()
-        _uiState.value = _uiState.value.copy(hasPendingSync = true)
-    }
+        val now = System.currentTimeMillis()
+        if (now - lastLivePublishEpochMs < LIVE_UPDATE_INTERVAL_MS) return
+        lastLivePublishEpochMs = now
+        val sequenceNumber = synchronized(sequenceLock) { ++nextSequenceNumber }
 
-    private fun clearPendingSummaryFlag() {
-        val context = appContext ?: return
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_PENDING_SYNC, false)
-            .apply()
-        _uiState.value = _uiState.value.copy(hasPendingSync = false)
-    }
-
-    private fun loadPendingSummary(): RunSummary? {
-        val context = appContext ?: return null
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (!prefs.getBoolean(KEY_PENDING_SYNC, false) || !prefs.contains("last_sessionId")) {
-            return null
-        }
-
-        return RunSummary(
-            sessionId = prefs.getLong("last_sessionId", 0),
-            sequenceNumber = prefs.getLong(KEY_LAST_SEQUENCE_NUMBER, 0),
-            durationMs = prefs.getLong("last_durationMs", 0),
-            distanceMeters = prefs.getFloat("last_distanceMeters", 0f).toDouble(),
-            steps = prefs.getLong("last_steps", 0),
-            averageHeartRate = prefs.getInt("last_avgHeartRate", 0).takeIf { it > 0 },
-            paceMsPerKm = prefs.getLong("last_paceMsPerKm", 0),
-            timestamp = prefs.getLong("last_timestamp", 0),
-        )
-    }
-
-    private fun loadLastSummary() {
-        val context = appContext ?: return
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (prefs.contains("last_sessionId")) {
-            val lastSummarySequence = prefs.getLong(KEY_LAST_SEQUENCE_NUMBER, 0)
-            nextSequenceNumber = maxOf(nextSequenceNumber, lastSummarySequence)
-            _uiState.value = _uiState.value.copy(
-                summary = RunSummary(
-                    sessionId = prefs.getLong("last_sessionId", 0),
-                    sequenceNumber = lastSummarySequence,
-                    durationMs = prefs.getLong("last_durationMs", 0),
-                    distanceMeters = prefs.getFloat("last_distanceMeters", 0f).toDouble(),
-                    steps = prefs.getLong("last_steps", 0),
-                    averageHeartRate = prefs.getInt("last_avgHeartRate", 0).takeIf { it > 0 },
-                    paceMsPerKm = prefs.getLong("last_paceMsPerKm", 0),
-                    timestamp = prefs.getLong("last_timestamp", 0),
-                ),
+        val request = PutDataMapRequest.create(DataLayerContracts.LIVE_RUN_PATH).apply {
+            putPayload(
+                sessionId = sessionId,
+                timestamp = now,
+                sequenceNumber = sequenceNumber,
+                elapsedMs = activeDurationMs,
+                distanceMeters = distanceMeters,
+                steps = steps,
+                heartRate = heartRate ?: 0,
+                paceMsPerKm = calculatePaceMsPerKm(activeDurationMs, distanceMeters),
+                isEnded = false,
             )
-        }
-        if (prefs.getBoolean(KEY_PENDING_SYNC, false)) {
-            _uiState.value = _uiState.value.copy(hasPendingSync = true)
-        }
-    }
-
-    private fun retryPendingSummarySync() {
-        val summary = loadPendingSummary() ?: return
-        val context = appContext ?: return
-        val dataClient = Wearable.getDataClient(context)
-        val request = PutDataMapRequest.create(
-            "${DataLayerContracts.SESSION_SUMMARY_ROOT}/${summary.sessionId}",
-        ).apply {
-            dataMap.putLong(DataLayerContracts.KEY_SESSION_ID, summary.sessionId)
-            dataMap.putLong(DataLayerContracts.KEY_TIMESTAMP, summary.timestamp)
-            dataMap.putLong(DataLayerContracts.KEY_SEQUENCE_NUMBER, summary.sequenceNumber)
-            dataMap.putLong(DataLayerContracts.KEY_ELAPSED_MS, summary.durationMs)
-            dataMap.putDouble(DataLayerContracts.KEY_DISTANCE_METERS, summary.distanceMeters)
-            dataMap.putLong(DataLayerContracts.KEY_STEPS, summary.steps)
-            dataMap.putInt(DataLayerContracts.KEY_HEART_RATE, summary.averageHeartRate ?: 0)
-            dataMap.putLong(DataLayerContracts.KEY_PACE_MS_PER_KM, summary.paceMsPerKm)
-            dataMap.putBoolean(DataLayerContracts.KEY_IS_ENDED, true)
         }.asPutDataRequest().setUrgent()
 
-        dataClient.putDataItem(request)
+        Wearable.getDataClient(context).putDataItem(request)
             .addOnSuccessListener {
-                _uiState.value = _uiState.value.copy(lastSyncEpochMs = System.currentTimeMillis())
+                Log.d(TAG, "Published live update session=$sessionId seq=$sequenceNumber")
             }
-            .addOnFailureListener {
-                _uiState.value = _uiState.value.copy(hasPendingSync = true)
+            .addOnFailureListener { error ->
+                Log.w(TAG, "Live update transport failed session=$sessionId seq=$sequenceNumber", error)
+                if (!_uiState.value.hasPendingSync) {
+                    _uiState.value = _uiState.value.copy(syncStatus = SyncStatus.FAILED)
+                }
             }
+    }
+
+    private fun publishPendingSummary(summary: RunSummary) {
+        val context = appContext ?: return
+        val request = PutDataMapRequest.create(
+            DataLayerContracts.sessionSummaryPath(summary.sessionId),
+        ).apply {
+            putPayload(
+                sessionId = summary.sessionId,
+                timestamp = summary.timestamp,
+                sequenceNumber = summary.sequenceNumber,
+                elapsedMs = summary.durationMs,
+                distanceMeters = summary.distanceMeters,
+                steps = summary.steps,
+                heartRate = summary.averageHeartRate ?: 0,
+                paceMsPerKm = summary.paceMsPerKm,
+                isEnded = true,
+            )
+            // The final sequence is immutable. This transport-only nonce makes
+            // an explicit retry observable even when the previous DataItem is
+            // still stored under the same session path.
+            dataMap.putLong(DataLayerContracts.KEY_DELIVERY_ATTEMPT, System.nanoTime())
+        }.asPutDataRequest().setUrgent()
+
+        Wearable.getDataClient(context).putDataItem(request)
+            .addOnSuccessListener {
+                Log.i(
+                    TAG,
+                    "Final summary placed in Data Layer; awaiting phone ACK " +
+                        "session=${summary.sessionId} seq=${summary.sequenceNumber}",
+                )
+                val pending = summaryStore.orEmptyPending()
+                val summaryStillPending = pending.any {
+                    it.sessionId == summary.sessionId && it.sequenceNumber == summary.sequenceNumber
+                }
+                if (summaryStillPending) {
+                    _uiState.value = _uiState.value.copy(
+                        hasPendingSync = true,
+                        syncStatus = SyncStatus.PENDING,
+                        statusMessage = "Waiting for phone acknowledgement",
+                    )
+                } else {
+                    _uiState.value = _uiState.value.copy(hasPendingSync = pending.isNotEmpty())
+                }
+            }
+            .addOnFailureListener { error ->
+                Log.e(
+                    TAG,
+                    "Final summary transport failed session=${summary.sessionId} seq=${summary.sequenceNumber}",
+                    error,
+                )
+                val pending = summaryStore.orEmptyPending()
+                val summaryStillPending = pending.any {
+                    it.sessionId == summary.sessionId && it.sequenceNumber == summary.sequenceNumber
+                }
+                if (summaryStillPending) {
+                    _uiState.value = _uiState.value.copy(
+                        hasPendingSync = true,
+                        syncStatus = SyncStatus.FAILED,
+                        statusMessage = "Sync failed; will retry",
+                    )
+                }
+            }
+    }
+
+    private fun PutDataMapRequest.putPayload(
+        sessionId: Long,
+        timestamp: Long,
+        sequenceNumber: Long,
+        elapsedMs: Long,
+        distanceMeters: Double,
+        steps: Long,
+        heartRate: Int,
+        paceMsPerKm: Long,
+        isEnded: Boolean,
+    ) {
+        dataMap.putLong(DataLayerContracts.KEY_SESSION_ID, sessionId)
+        dataMap.putLong(DataLayerContracts.KEY_TIMESTAMP, timestamp)
+        dataMap.putLong(DataLayerContracts.KEY_SEQUENCE_NUMBER, sequenceNumber)
+        dataMap.putLong(DataLayerContracts.KEY_ELAPSED_MS, elapsedMs)
+        dataMap.putDouble(DataLayerContracts.KEY_DISTANCE_METERS, distanceMeters)
+        dataMap.putLong(DataLayerContracts.KEY_STEPS, steps)
+        dataMap.putInt(DataLayerContracts.KEY_HEART_RATE, heartRate)
+        dataMap.putLong(DataLayerContracts.KEY_PACE_MS_PER_KM, paceMsPerKm)
+        dataMap.putBoolean(DataLayerContracts.KEY_IS_ENDED, isEnded)
+    }
+
+    private fun startConnectionMonitoring() {
+        if (connectionMonitoringStarted) return
+        connectionMonitoringStarted = true
+        val context = appContext ?: return
+        val nodeClient = Wearable.getNodeClient(context)
+
+        scope.launch {
+            while (true) {
+                runCatching { nodeClient.connectedNodes.await().isNotEmpty() }
+                    .onSuccess { isConnected ->
+                        val wasConnected = _uiState.value.isPhoneConnected
+                        if (wasConnected != isConnected) {
+                            _uiState.value = _uiState.value.copy(isPhoneConnected = isConnected)
+                            Log.i(TAG, "Phone connection changed: connected=$isConnected")
+                        }
+                        val now = System.currentTimeMillis()
+                        val retryDue = now - lastPendingRetryEpochMs >= PENDING_RETRY_INTERVAL_MS
+                        if (isConnected && summaryStore.orEmptyPending().isNotEmpty() &&
+                            ((!wasConnected && isConnected) || retryDue)
+                        ) {
+                            retryPendingSummarySync()
+                        }
+                    }
+                    .onFailure { Log.w(TAG, "Unable to query connected phone nodes", it) }
+                delay(CONNECTION_POLL_INTERVAL_MS)
+            }
+        }
     }
 
     private fun checkCapabilities() {
         val client = exerciseClient ?: return
         scope.launch {
-            runCatching { client.getCapabilities() }
+            runCatching { client.getCapabilities().getExerciseTypeCapabilities(ExerciseType.RUNNING) }
                 .onSuccess { capabilities ->
-                    val runningCapabilities =
-                        capabilities.getExerciseTypeCapabilities(ExerciseType.RUNNING)
+                    val supported = supportsRequiredMetrics(capabilities)
                     _uiState.value = _uiState.value.copy(
-                        isSupported = supportsRequiredMetrics(runningCapabilities),
+                        capabilitiesChecked = true,
+                        isSupported = supported,
+                        errorMessage = if (supported) {
+                            _uiState.value.errorMessage
+                        } else {
+                            "This watch must support heart rate, distance, and steps for running."
+                        },
                     )
                 }
-                .onFailure {
-                    _uiState.value = _uiState.value.copy(
-                        isSupported = false,
-                        errorMessage = it.message ?: "Unable to read Health Services capabilities.",
-                    )
-                }
+                .onFailure { setCapabilityError(it.message ?: "Unable to read Health Services capabilities.") }
         }
+    }
+
+    private fun setCapabilityError(message: String) {
+        Log.e(TAG, message)
+        _uiState.value = _uiState.value.copy(
+            phase = if (_uiState.value.phase == TrackingPhase.STARTING) TrackingPhase.ERROR else _uiState.value.phase,
+            capabilitiesChecked = true,
+            isSupported = false,
+            statusMessage = null,
+            errorMessage = message,
+        )
+    }
+
+    private fun setFatalError(message: String) {
+        _uiState.value = _uiState.value.copy(
+            phase = TrackingPhase.ERROR,
+            statusMessage = null,
+            errorMessage = message,
+        )
     }
 
     private fun supportsRequiredMetrics(capabilities: ExerciseTypeCapabilities): Boolean {
-        val requiredMetrics = setOf(
-            DataType.HEART_RATE_BPM,
-            DataType.DISTANCE_TOTAL,
-            DataType.STEPS_TOTAL,
-        )
-        return requiredMetrics.all { it in capabilities.supportedDataTypes }
+        return REQUIRED_DATA_TYPES.all { it in capabilities.supportedDataTypes }
     }
 
-    private fun maybeSendUpdate(
-        distanceMeters: Double,
-        steps: Long,
-        heartRate: Int?,
-        activeDurationMs: Long,
-        ended: Boolean,
-        summary: RunSummary?,
-    ) {
-        val context = appContext ?: return
-        val now = System.currentTimeMillis()
-
-        if (!ended && now - lastSyncAttemptEpochMs < SYNC_INTERVAL_MS) {
-            _uiState.value = _uiState.value.copy(hasPendingSync = true)
-            return
-        }
-
-        lastSyncAttemptEpochMs = now
-        _uiState.value = _uiState.value.copy(hasPendingSync = false)
-
-        val paceMsPerKm = calculatePaceMsPerKm(activeDurationMs, distanceMeters)
-        val dataClient = Wearable.getDataClient(context)
-
-        if (!ended) {
-            val liveSequenceNumber = nextSequenceNumber + 1L
-            nextSequenceNumber = liveSequenceNumber
-
-            val liveRequest = PutDataMapRequest.create(DataLayerContracts.LIVE_RUN_PATH).apply {
-                dataMap.putLong(DataLayerContracts.KEY_SESSION_ID, sessionId)
-                dataMap.putLong(DataLayerContracts.KEY_TIMESTAMP, now)
-                dataMap.putLong(DataLayerContracts.KEY_SEQUENCE_NUMBER, liveSequenceNumber)
-                dataMap.putLong(DataLayerContracts.KEY_ELAPSED_MS, activeDurationMs)
-                dataMap.putDouble(DataLayerContracts.KEY_DISTANCE_METERS, distanceMeters)
-                dataMap.putLong(DataLayerContracts.KEY_STEPS, steps)
-                dataMap.putInt(DataLayerContracts.KEY_HEART_RATE, heartRate ?: 0)
-                dataMap.putLong(DataLayerContracts.KEY_PACE_MS_PER_KM, paceMsPerKm)
-                dataMap.putBoolean(DataLayerContracts.KEY_IS_ENDED, false)
-            }.asPutDataRequest().setUrgent()
-
-            dataClient.putDataItem(liveRequest)
-                .addOnSuccessListener {
-                    _uiState.value = _uiState.value.copy(lastSyncEpochMs = now, hasPendingSync = false)
-                }
-                .addOnFailureListener {
-                    _uiState.value = _uiState.value.copy(hasPendingSync = true)
-                }
-            return
-        }
-
-        val finalSummary = summary ?: RunSummary(
-            sessionId = sessionId,
-            sequenceNumber = nextSequenceNumber + 1L,
-            durationMs = activeDurationMs,
-            distanceMeters = distanceMeters,
-            steps = steps,
-            averageHeartRate = heartRate,
-            paceMsPerKm = paceMsPerKm,
-            timestamp = now,
-        )
-        nextSequenceNumber = maxOf(nextSequenceNumber, finalSummary.sequenceNumber)
-
-        val summaryRequest = PutDataMapRequest.create(
-            "${DataLayerContracts.SESSION_SUMMARY_ROOT}/$sessionId",
-        ).apply {
-            dataMap.putLong(DataLayerContracts.KEY_SESSION_ID, finalSummary.sessionId)
-            dataMap.putLong(DataLayerContracts.KEY_TIMESTAMP, finalSummary.timestamp)
-            dataMap.putLong(DataLayerContracts.KEY_SEQUENCE_NUMBER, finalSummary.sequenceNumber)
-            dataMap.putLong(DataLayerContracts.KEY_ELAPSED_MS, finalSummary.durationMs)
-            dataMap.putDouble(DataLayerContracts.KEY_DISTANCE_METERS, finalSummary.distanceMeters)
-            dataMap.putLong(DataLayerContracts.KEY_STEPS, finalSummary.steps)
-            dataMap.putInt(DataLayerContracts.KEY_HEART_RATE, finalSummary.averageHeartRate ?: 0)
-            dataMap.putLong(DataLayerContracts.KEY_PACE_MS_PER_KM, finalSummary.paceMsPerKm)
-            dataMap.putBoolean(DataLayerContracts.KEY_IS_ENDED, true)
-        }.asPutDataRequest().setUrgent()
-
-        dataClient.putDataItem(summaryRequest)
-            .addOnSuccessListener {
-                _uiState.value = _uiState.value.copy(lastSyncEpochMs = now, hasPendingSync = true)
+    private fun hasRequiredPermissions(context: Context): Boolean {
+        val permissions = buildList {
+            add(Manifest.permission.ACTIVITY_RECOGNITION)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
             }
-            .addOnFailureListener {
-                savePendingSummary(finalSummary)
+            if (Build.VERSION.SDK_INT >= 36) {
+                add(READ_HEART_RATE_PERMISSION)
+            } else {
+                add(Manifest.permission.BODY_SENSORS)
             }
+        }
+        return permissions.all {
+            ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+        }
     }
 
     private fun clearCallback() {
         val client = exerciseClient ?: return
         scope.launch {
             runCatching { client.clearUpdateCallback(callback) }
+                .onFailure { Log.w(TAG, "Unable to clear Health Services callback", it) }
         }
     }
 
@@ -579,10 +697,7 @@ object FitnessTracker {
         checkpointEpochMs: Long?,
         phase: TrackingPhase,
     ): Long {
-        if (checkpointEpochMs == null) {
-            return baseDurationMs
-        }
-
+        if (checkpointEpochMs == null) return baseDurationMs
         return if (phase == TrackingPhase.RUNNING) {
             baseDurationMs + (Instant.now().toEpochMilli() - checkpointEpochMs).coerceAtLeast(0L)
         } else {
@@ -590,14 +705,30 @@ object FitnessTracker {
         }
     }
 
-    private fun calculatePaceMsPerKm(
-        elapsedMs: Long,
-        distanceMeters: Double,
-    ): Long {
-        if (elapsedMs <= 0L || distanceMeters < 10.0) {
-            return 0L
-        }
-
+    private fun calculatePaceMsPerKm(elapsedMs: Long, distanceMeters: Double): Long {
+        if (elapsedMs <= 0L || distanceMeters < 10.0) return 0L
         return (elapsedMs / (distanceMeters / 1_000.0)).toLong()
     }
+
+    private fun RunSummaryStore?.orEmptyPending(): List<RunSummary> {
+        return this?.pendingSummaries().orEmpty()
+    }
+
+    private val REQUIRED_DATA_TYPES = setOf(
+        DataType.HEART_RATE_BPM,
+        DataType.DISTANCE_TOTAL,
+        DataType.STEPS_TOTAL,
+    )
+    private val ACTIVE_PHASES = setOf(
+        TrackingPhase.STARTING,
+        TrackingPhase.RUNNING,
+        TrackingPhase.PAUSED,
+        TrackingPhase.STOPPING,
+    )
+    private val TRACKABLE_PHASES = setOf(
+        TrackingPhase.STARTING,
+        TrackingPhase.RUNNING,
+        TrackingPhase.PAUSED,
+    )
+    private const val READ_HEART_RATE_PERMISSION = "android.permission.health.READ_HEART_RATE"
 }

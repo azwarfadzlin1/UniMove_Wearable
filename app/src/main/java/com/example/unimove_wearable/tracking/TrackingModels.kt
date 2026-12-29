@@ -10,6 +10,14 @@ enum class TrackingPhase {
     ERROR,
 }
 
+enum class SyncStatus {
+    NONE,
+    PENDING,
+    RETRYING,
+    SYNCED,
+    FAILED,
+}
+
 data class RunSummary(
     val sessionId: Long,
     val sequenceNumber: Long,
@@ -23,7 +31,8 @@ data class RunSummary(
 
 data class TrackingUiState(
     val phase: TrackingPhase = TrackingPhase.IDLE,
-    val isSupported: Boolean = true,
+    val capabilitiesChecked: Boolean = false,
+    val isSupported: Boolean = false,
     val isPhoneConnected: Boolean = false,
     val distanceMeters: Double = 0.0,
     val steps: Long = 0,
@@ -32,6 +41,7 @@ data class TrackingUiState(
     val activeDurationCheckpointEpochMs: Long? = null,
     val lastSyncEpochMs: Long? = null,
     val hasPendingSync: Boolean = false,
+    val syncStatus: SyncStatus = SyncStatus.NONE,
     val lastCompletedSessionId: Long? = null,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
